@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "functional_tolerance_tvd": 1e-6,
+  "validation_criteria": {
+    "structural": [
+      "num_qubits equals expected.num_qubits",
+      "num_clbits equals expected.num_clbits",
+      "the multiset of gate names equals one of expected.gate_multisets",
+      "the set of measured qubits equals expected.measured_qubits"
+    ],
+    "functional": "total variation distance between the generated circuit's exact Statevector outcome probabilities and ideal_distribution is at most functional_tolerance_tvd",
+    "informational": "sampled TVD between Aer counts / shots and ideal_distribution, reported with n = shots; never used for pass or fail"
+  },
+  "cases": [
+    {
+      "id": "superposition",
+      "title": "Single-qubit superposition",
+      "prompt": "Create a one-qubit circuit that puts the qubit into an equal superposition of 0 and 1 with a Hadamard gate, then measure it into classical bit 0.",
+      "reference_example_id": "superposition",
+      "expected": {
+        "num_qubits": 1,
+        "num_clbits": 1,
+        "gate_multisets": [{"h": 1}],
+        "measured_qubits": [0]
+      },
+      "ideal_distribution": {"0": 0.5, "1": 0.5}
+    },
+    {
+      "id": "bit-flip",
+      "title": "Bit flip",
+      "prompt": "Quantum bit flip: prepare one qubit in the zero state, apply a single X gate, and measure that qubit into classical bit 0.",
+      "reference_example_id": "bit-flip",
+      "expected": {
+        "num_qubits": 1,
+        "num_clbits": 1,
+        "gate_multisets": [{"x": 1}],
+        "measured_qubits": [0]
+      },
+      "ideal_distribution": {"1": 1.0}
+    },
+    {
+      "id": "bell",
+      "title": "Bell state",
+      "prompt": "Generate a Bell state on two qubits: Hadamard on qubit 0, CNOT from qubit 0 to qubit 1, then measure qubit 0 into classical bit 0 and qubit 1 into classical bit 1.",
+      "reference_example_id": "bell",
+      "expected": {
+        "num_qubits": 2,
+        "num_clbits": 2,
+        "gate_multisets": [{"h": 1, "cx": 1}],
+        "measured_qubits": [0, 1]
+      },
+      "ideal_distribution": {"00": 0.5, "11": 0.5}
+    },
+    {
+      "id": "ghz-3",
+      "title": "Three-qubit GHZ state",
+      "prompt": "Create a quantum circuit with three qubits that prepares a GHZ state: Hadamard on qubit 0, CNOT from 0 to 1, CNOT from 0 to 2, and measure each qubit i into classical bit i.",
+      "reference_example_id": "ghz",
+      "expected": {
+        "num_qubits": 3,
+        "num_clbits": 3,
+        "gate_multisets": [{"h": 1, "cx": 2}],
+        "measured_qubits": [0, 1, 2]
+      },
+      "ideal_distribution": {"000": 0.5, "111": 0.5}
+    }
+  ]
+}

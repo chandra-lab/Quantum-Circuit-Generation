@@ -6,6 +6,7 @@ from typing import Any
 
 from app.core.config import Settings
 from app.core.errors import AppError, CircuitValidationError, ExtractionError
+from app.research import probe
 from app.quantum.simulator import simulate_spec
 from app.quantum.visualizer import circuit_to_svg
 from app.schemas.circuit import CircuitSpec, inspect_spec
@@ -66,7 +67,10 @@ def simulation_body(
     shots: int,
     seed: int | None = None,
 ) -> dict[str, Any]:
-    output, circuit = simulate_spec(spec, shots=shots, seed=seed)
+    probe.simulation_requested(shots, seed)
+    with probe.stage("simulation"):
+        output, circuit = simulate_spec(spec, shots=shots, seed=seed)
+    probe.simulated(output, seed)
     svg = circuit_to_svg(circuit)
     return {
         "spec": spec.public_dict(),
@@ -95,6 +99,7 @@ def run_simulation(
     source: str,
     seed: int | None = None,
 ) -> dict[str, Any]:
+    probe.submitted_spec(payload)
     resolved = resolve_shots(shots, settings)
     spec, errors = inspect_spec(
         payload,
@@ -104,6 +109,7 @@ def run_simulation(
     if spec is None or errors:
         _record(history, kind="simulate", source=source, prompt=None, spec=None, valid=False)
         raise CircuitValidationError(errors)
+    probe.validated(spec)
     try:
         body = simulation_body(spec, shots=resolved, seed=seed)
     except Exception:
@@ -120,15 +126,18 @@ async def run_generation(
     settings: Settings,
     history: RunHistoryRepository,
 ) -> dict[str, Any]:
+    probe.prompt(prompt)
     provider.ensure_configured()
     try:
-        generated = await request_circuit_spec(provider, prompt, settings)
+        with probe.stage("generation"):
+            generated = await request_circuit_spec(provider, prompt, settings)
     except CircuitValidationError as exc:
         _record(history, kind="generate", source="llm", prompt=prompt, spec=None, valid=False)
         raise exc
     except Exception:
         _record(history, kind="generate", source="llm", prompt=prompt, spec=None, valid=False)
         raise
+    probe.generated(generated)
     _record(history, kind="generate", source="llm", prompt=prompt, spec=generated.spec, valid=True)
     return _generation_payload(prompt, generated)
 
@@ -140,12 +149,16 @@ async def run_generation_and_simulation(
     provider: CircuitLLM,
     settings: Settings,
     history: RunHistoryRepository,
+    seed: int | None = None,
 ) -> dict[str, Any]:
+    probe.prompt(prompt)
     provider.ensure_configured()
     resolved = resolve_shots(shots, settings)
     try:
-        generated = await request_circuit_spec(provider, prompt, settings)
-        simulated = simulation_body(generated.spec, shots=resolved)
+        with probe.stage("generation"):
+            generated = await request_circuit_spec(provider, prompt, settings)
+        probe.generated(generated)
+        simulated = simulation_body(generated.spec, shots=resolved, seed=seed)
     except CircuitValidationError:
         _record(
             history,
@@ -214,13 +227,16 @@ async def run_file_generation_and_simulation(
     settings: Settings,
     history: RunHistoryRepository,
 ) -> dict[str, Any]:
+    probe.file_input(upload, instructions)
     resolve_shots(shots, settings)
-    extraction = await extract_question(
-        upload,
-        instructions=instructions,
-        provider=provider,
-        settings=settings,
-    )
+    with probe.stage("extraction"):
+        extraction = await extract_question(
+            upload,
+            instructions=instructions,
+            provider=provider,
+            settings=settings,
+        )
+    probe.extraction(extraction)
     try:
         body = await run_generation_and_simulation(
             prompt=file_question_prompt(extraction["text"], instructions),

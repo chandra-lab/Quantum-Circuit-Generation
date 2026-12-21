@@ -5,12 +5,13 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fastapi import APIRouter, File, Form, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.errors import AppError
 from app.quantum.examples import example_catalog
 from app.quantum.simulator import simulator_status
+from app.research.dependencies import track_experiment
 from app.services.extraction import check_upload
 from app.services.workflow import (
     run_file_generation_and_simulation,
@@ -86,6 +87,7 @@ def health(request: Request) -> dict[str, object]:
             "max_pdf_pages": settings.max_pdf_pages,
             "media_types": ["image/png", "image/jpeg", "image/webp", "application/pdf"],
         },
+        "research": {"tracking_enabled": request.app.state.research.enabled},
     }
 
 
@@ -100,7 +102,10 @@ def validate(payload: dict[str, Any], request: Request) -> dict[str, Any]:
     return validate_payload(spec_payload, request.app.state.settings)
 
 
-@router.post("/circuits/simulate")
+@router.post(
+    "/circuits/simulate",
+    dependencies=[Depends(track_experiment("direct_simulate", simulate=True))],
+)
 def simulate(body: SimulateRequest, request: Request) -> dict[str, Any]:
     return run_simulation(
         body.spec,
@@ -111,7 +116,10 @@ def simulate(body: SimulateRequest, request: Request) -> dict[str, Any]:
     )
 
 
-@router.post("/circuits/generate")
+@router.post(
+    "/circuits/generate",
+    dependencies=[Depends(track_experiment("live_llm", simulate=False))],
+)
 async def generate(body: GenerateRequest, request: Request) -> dict[str, Any]:
     settings = request.app.state.settings
     prompt = _checked_prompt(body.prompt, settings.max_prompt_chars)
@@ -123,7 +131,10 @@ async def generate(body: GenerateRequest, request: Request) -> dict[str, Any]:
     )
 
 
-@router.post("/circuits/generate-and-simulate")
+@router.post(
+    "/circuits/generate-and-simulate",
+    dependencies=[Depends(track_experiment("live_llm", simulate=True))],
+)
 async def generate_and_simulate(
     body: GenerateAndSimulateRequest,
     request: Request,
@@ -139,7 +150,10 @@ async def generate_and_simulate(
     )
 
 
-@router.post("/circuits/generate-from-file")
+@router.post(
+    "/circuits/generate-from-file",
+    dependencies=[Depends(track_experiment("file_prompt", simulate=True))],
+)
 async def generate_from_file(
     request: Request,
     file: UploadFile = File(...),
