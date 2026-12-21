@@ -241,10 +241,117 @@ All JSON errors use this shape:
 | `POST` | `/api/circuits/simulate` | Body `{"spec": {...}, "shots": 1000}`. Counts, probabilities, metadata, SVG, and `learner_explanation`. No Groq key required |
 | `POST` | `/api/circuits/generate-and-simulate` | Body `{"prompt": "...", "shots": 1000}`. Spec, validation, diagram, counts, probabilities, and `learner_explanation` |
 | `POST` | `/api/circuits/generate-from-file` | Multipart fields `file`, optional `prompt`, optional `shots`. The generate-and-simulate response plus `extraction` |
+| `GET` | `/api/research/experiments` | Experiment records, newest first. Query `source`, `status`, `run_id`, `since`, `until`, `limit` (1 to 200, default 50), `offset` |
+| `GET` | `/api/research/experiments/{experiment_id}` | One full record. HTTP 404 `experiment_not_found` if unknown |
+| `GET` | `/api/research/summary` | Evaluation summary per group and per source. Query `source`, `since`, `until` |
+| `GET` | `/api/research/benchmarks` | The four benchmark definitions, validation criteria, and the 10 most recent runs |
+| `POST` | `/api/research/benchmarks/run` | Body `{"mode": "reference" \| "llm", "benchmark_ids"?, "shots"?, "seed"?, "repeats"?}`. Runs benchmarks and returns per-case results |
+| `GET` | `/api/research/export/jsonl` | Streams records as `application/x-ndjson`, oldest first, with the same filters as the list |
+
+The circuit endpoints are unchanged. A tracked request that succeeds also carries an `X-Experiment-Id` response header; the JSON bodies have no new fields. `/api/health` gains one field, `research.tracking_enabled`.
 
 `shots` defaults to `SHOTS` (1000) and must be between 1 and `MAX_SHOTS`. Oversized bodies return HTTP 413. Invalid specs on simulate return HTTP 422. Provider rate limits return HTTP 429. Provider failures return HTTP 502. A timed-out model call returns HTTP 504.
 
 Direct browser calls to port 8000 are limited by `CORS_ORIGINS`. The Compose UI does not need that, because nginx makes `/api` same-origin.
+
+## Research experiment tracking
+
+Every attempt on `POST /api/circuits/generate`, `/simulate`, `/generate-and-simulate`, `/generate-from-file`, and every benchmark case produces exactly one experiment record, including attempts that fail. The code is in `backend/app/research/`. It is separate from the offline PyTorch classifier in `research/ml`.
+
+### How it hooks in
+
+Each circuit route has a FastAPI dependency (`track_experiment` in `backend/app/research/dependencies.py`) that opens one attempt before the handler runs and saves it after. The handlers themselves are unchanged. The workflow functions in `backend/app/services/workflow.py` report progress through small calls in `backend/app/research/probe.py` (prompt, generated spec, validation, simulation result, timings); they do nothing when no attempt is open. Exceptions pass through the dependency untouched, so status codes and bodies stay the same. If writing a record fails, the failure is logged and the request continues. If the database cannot be opened at startup, tracking turns itself off and the research endpoints return HTTP 503 `research_tracking_disabled`.
+
+Requests rejected before a handler runs (HTTP 413 from the size limit, HTTP 422 for a malformed request body) are not recorded.
+
+### What is recorded
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `created_at` | UUID and UTC timestamp |
+| `source` | `live_llm` (typed prompts), `file_prompt`, `direct_simulate`, `reference_example` (a `/simulate` call whose spec equals a predefined reference spec exactly), or `benchmark` |
+| `prompt`, `input_meta` | The typed prompt. For files: the extracted text, the media type, the size in bytes, the extraction method and page counts, and any typed instructions |
+| `llm_provider`, `llm_model`, `llm_vision_model`, `llm_attempts` | The provider and configured model. The vision model only when an image or scanned PDF was read |
+| `generation_status`, `generation_latency_ms` | `succeeded`, `failed`, `not_reached`, or `not_applicable`. Latency covers all LLM retries and backoff |
+| `circuit_spec`, `validation_status`, `validation_errors` | The generated or submitted circuit JSON, kept even when it fails validation |
+| `num_qubits`, `num_clbits`, `gate_count`, `gate_counts`, `depth` | Set once the circuit validates. Depth is Qiskit's depth of the built circuit, measurements included |
+| `simulation_status`, `shots`, `seed`, `counts`, `probabilities`, `simulation_latency_ms` | `simulation_status` is `succeeded`, `failed`, `not_reached`, or `not_requested` (`/generate`) |
+| `status`, `http_status`, `error_stage`, `error_code`, `error_message` | Error stage is `request`, `configuration`, `extraction`, `generation`, `validation`, or `simulation` |
+| `run_id`, `benchmark_id`, `benchmark_mode`, `evaluation` | Benchmark records only |
+| `app_version`, `git_sha` | `git_sha` comes from the optional `GIT_SHA` variable |
+
+Never recorded: API keys, request headers, client IPs, uploaded file bytes, and uploaded filenames. As a second line of defence, any occurrence of `GROQ_API_KEY` in a record is replaced with `[REDACTED]` before it is written. Tests check the stored database file and the export for the key, header values, and the client address.
+
+### Storage
+
+SQLite through SQLAlchemy 2.x, in two tables, `experiments` and `benchmark_runs`. The spec, counts, probabilities, gate counts, and evaluation are JSON columns. Tables are created at startup. Code talks to an `ExperimentRepository` interface (`backend/app/research/repository.py`). `RESEARCH_DB_PATH` takes a file path or a full SQLAlchemy URL, so moving to Postgres needs a driver package and a URL.
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `RESEARCH_TRACKING_ENABLED` | `true` | `false` stops recording. The research read endpoints then return HTTP 503 |
+| `RESEARCH_DB_PATH` | `/data/research.db` in Compose, `data/research.db` locally | |
+| `GIT_SHA` | empty | Optional, stored on each record |
+
+In Compose the backend mounts the named volume `research-data` at `/data`. Records survive `docker compose down`, restarts, and rebuilds. `docker compose down -v` deletes the volume and every record. A named volume lives inside Docker's own storage, so it behaves the same on Windows Docker Desktop (in the WSL 2 VM, no Windows path permissions involved) and in Codespaces (in the storage of the dev container's docker-in-docker daemon, which survives stopping and restarting the Codespace; rebuilding the dev container can discard it). The dev container needs no change. To back up: `docker compose cp backend:/data/research.db ./research.db`.
+
+### Benchmarks
+
+The four cases live in `backend/app/research/benchmarks/cases.json`: single-qubit superposition, bit flip, Bell state, and three-qubit GHZ. Each has a natural-language prompt, a reference spec taken from the existing reference examples, expected properties (qubits, classical bits, allowed gate-name multisets, measured qubits), and an ideal outcome distribution.
+
+Two modes:
+
+- `reference` runs the reference specs through the same validation and Aer simulation. It needs no Groq key. It is a pipeline self-check and is labelled that way everywhere; it says nothing about LLM accuracy.
+- `llm` sends each prompt to the configured model through the normal generate-and-simulate workflow. Without `GROQ_API_KEY` it returns the same HTTP 503 `configuration_error` as `/api/circuits/generate`, and the run is stored as failed with no case records.
+
+Each run gets a `run_id`; each case is an experiment record with that `run_id`. Aer is seeded with `seed + repeat` (repeat counts from 0). When no seed is given, one is chosen and returned, so every run can be reproduced.
+
+```bash
+# API
+curl -X POST http://localhost:8080/api/research/benchmarks/run \
+  -H 'Content-Type: application/json' \
+  -d '{"mode": "reference", "seed": 1234, "shots": 1000}'
+
+# CLI inside the backend container. <ts> becomes a UTC timestamp. A relative
+# --output is placed next to the database, so this writes /data/runs/... on the volume.
+docker compose exec backend python -m app.research.benchmarks run --mode reference --seed 1234 --output "runs/benchmark-<ts>.json"
+docker compose exec backend python -m app.research.benchmarks run --mode llm --seed 1234 --repeats 3
+docker compose exec backend python -m app.research.benchmarks list
+docker compose cp backend:/data/runs ./benchmark-runs
+```
+
+Options: `--ids bell ghz-3`, `--shots N`, `--seed N`, `--repeats 1..10`. The CLI exits 2 on a configuration error.
+
+### Evaluation metrics
+
+- **Generated**: the model (or the reference) produced circuit JSON.
+- **Validated**: the JSON passed the circuit schema and limits. Passing validation is never treated as correctness.
+- **Structurally matching**: same qubit and classical-bit counts, the multiset of gate names equals one of the allowed multisets, and the same set of measured qubits. Gate order and operands are not compared.
+- **Functionally verified**: the exact outcome distribution of the generated circuit, computed from its Qiskit `Statevector` with the spec's measurement wiring, is within total variation distance (TVD) 1e-6 of the case's ideal distribution. TVD is ½ Σ |p(x) − q(x)|.
+- **Sampled TVD**: TVD between the Aer counts divided by shots and the ideal distribution, reported with its `n` (the shot count). It is informational and never decides pass or fail.
+
+Structural and functional results are separate booleans. A circuit with different gates can be functionally verified without matching structurally (for example `ry(π/2)` for the superposition, or `Y` for the bit flip). A circuit can match structurally and still be wrong (for example Bell with the Hadamard on qubit 1). Each case reports one `state`, the furthest of `generated`, `validated`, `structurally_matching`, `functionally_verified` it reached.
+
+`GET /api/research/summary` reports, for each group and each source: totals, succeeded and failed counts, attempted/succeeded/failed per stage, failures by stage, validation and simulation success rates, mean and median generation and simulation latency (successful stages only), gate frequency, and mean, max, and distribution of qubits and depth. Every rate and average includes its sample size `n`. The groups are `live_llm` (typed and file prompts), `direct_simulation` (user specs and reference examples), `benchmark_reference`, and `benchmark_llm`. There is no number that mixes benchmark records with live LLM traffic.
+
+### JSONL export
+
+`GET /api/research/export/jsonl` streams one full record per line, oldest first, read from the database in batches. It accepts the list filters:
+
+```bash
+curl -o experiments.jsonl "http://localhost:8080/api/research/export/jsonl?source=benchmark&status=succeeded"
+```
+
+### Research Experiments page
+
+The **Research Experiments** link in the top navigation (`#/research`) opens a page with summary cards for each group, gate-frequency and qubit/depth charts, a paginated history table with source and status filters, a detail drawer with the full record, the benchmark runner, and an Export JSONL button. LLM mode is disabled with a note when `/api/health` reports no Groq key, or after a 503. The workbench page and the Learner/Pro toggle are unchanged.
+
+### Integrity rules
+
+- Everything shown comes from stored records. Nothing is estimated or filled in.
+- Failed attempts are recorded with the stage and error that stopped them.
+- Every rate and average carries its `n`.
+- Reference-mode results are a pipeline self-check and are never reported as LLM accuracy.
+- Benchmark and live LLM results stay in separate groups.
 
 ## Example prompts
 
@@ -293,6 +400,8 @@ npm run build
 ```
 
 `ResultsPanel.pro.test.tsx` snapshots the Pro results markup, so an accidental change to the Pro view fails the suite.
+
+Research tracking tests (`backend/tests/test_research_tracking.py`, `test_research_benchmarks.py`, `test_research_api.py`) use temporary SQLite files and a fake provider. `frontend/src/pages/ResearchPage.test.tsx` covers the research page with a mocked `fetch`.
 
 Check the Compose file without building images:
 
@@ -398,11 +507,12 @@ backend/app/api          HTTP routes
 backend/app/core         settings and error types
 backend/app/schemas      circuit spec
 backend/app/services     Groq provider, retries, history, workflows, file extraction
+backend/app/research     experiment tracking, repository, evaluation, benchmarks, /api/research routes
 backend/app/quantum      gate map, builder, Aer, SVG, reference specs
 backend/app/utils        redaction and shot limits
 backend/tests            pytest
 frontend/src/components  UI pieces
-frontend/src/pages       home page
+frontend/src/pages       home page and Research Experiments page
 frontend/src/services    API client
 frontend/src/hooks       request state
 frontend/src/types       shared response types
