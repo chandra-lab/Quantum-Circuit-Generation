@@ -57,7 +57,7 @@ Generation does not wait on the database. If SQLite cannot be opened or a write 
 | Language model | Groq via `GROQ_API_KEY` and `GROQ_MODEL`. Structured JSON when the model supports it. `GROQ_VISION_MODEL` reads images |
 | File prompts | `pypdf` for PDF text, `pypdfium2` and Pillow to render scanned pages |
 | Quantum | Qiskit and Qiskit Aer. No `eval` or `exec`. No model-authored Python |
-| Machine learning | CPU PyTorch in the backend image. The API imports it only for a version check. The offline `backend/research` classifier uses it |
+| Machine learning | CPU PyTorch in the backend image. The API imports it only for a version check. The offline `research/ml` classifier has its own image |
 | History | Optional SQLite behind a repository interface |
 | Runtime | Docker Compose. The host does not need Python or Node |
 
@@ -317,116 +317,79 @@ Possible later uses, none of which are implemented and none of which have result
 
 ## PyTorch experimentation workflow
 
-`backend/research/` is an offline experiment harness. It trains a small **circuit-category classifier on synthetic, rule-labelled circuit specs**. It does not generate circuits, it is not compared with the Groq model, and nothing in the web app calls it. It is a reproducible baseline for future research: a fixed dataset, documented features, a model, splits, metrics, and saved runs that later experiments can replace one piece at a time.
+`research/ml/` is a small, offline PyTorch experiment for **quantum circuit classification on synthetic, rule-labelled circuit specs**. It lives outside `backend/`, has its own requirements (CPU torch and numpy) and its own Docker image, and is not part of the circuit generation workflow: it does not generate circuits, nothing in the web app calls it, and it makes no claim that PyTorch improves circuit generation. Full details are in [`research/ml/README.md`](research/ml/README.md).
 
-The FastAPI process never imports `research`, and `app` imports no torch at startup (a test checks this). Only `research/model.py`, `train.py` and `evaluate.py` import torch. Dataset generation and feature extraction need just the app's own dependencies.
+> **Generalisation caveat.** The default dataset is small (700 specs), synthetic and rule-labelled. Results on it say nothing about real-world performance; meaningful generalisation needs a larger, representative dataset. The CLI prints this with every run, and `metrics.json` stores it.
 
-### Dataset
-
-`python -m research generate-dataset` writes `backend/research/data/circuits.jsonl` (one `{"id", "category", "spec"}` object per line) and a `circuits.meta.json` with class counts, the generator config and a SHA-256 of the records. The default config produces 300 specs for each of 7 categories (2,100 in total), with a fixed seed. Every spec is passed through the app's `normalize_spec` with `MAX_QUBITS=8` and `max_gates=128`, so it is a valid `CircuitSpec`.
-
-| Category | Construction |
-| --- | --- |
-| `superposition` | H on a random non-empty subset of qubits, sometimes followed by one z, s or t on one of those qubits |
-| `bell` | H on a control and one CX to a target, with optional X on the target first and Z on the control after (the four Bell states) |
-| `ghz` | H on a root, then CX gates in a star or a chain over 3 or more qubits |
-| `basis_state` | X on a random non-empty subset (bit flips), sometimes one Z |
-| `rotation` | 3 to 12 rx/ry/rz gates with \|angle\| ≥ 0.1 on random qubits, at most one extra h/s/t, no two-qubit gates |
-| `swap_permutation` | X on a non-empty subset, then 1 to 4 SWAPs |
-| `random_mixed` | 6 to 16 gates from the full allowlist, always including a CX or CZ, a rotation, and one of h/y/s/t |
-
-Qubit counts are drawn up to 8 (at least 2 for two-qubit categories and 3 for GHZ), qubits and angles are random, and up to 4 padding operations are inserted that do not change the prepared state: an identity gate anywhere, or an adjacent `x x` or `z z` pair on one qubit. Every qubit is measured. The label is the recipe that built the spec, so it is correct by construction.
+The `qcg_ml` package never imports the backend, and the API never imports `qcg_ml`. A backend test checks that creating the FastAPI app does not import torch, and an ML test checks the same for the dataset and feature code. The backend image still installs CPU torch, and `/api/health` still reports it.
 
 ### Features
 
-`research/features.py` turns a spec into 28 numbers, in a fixed order. Each run saves the descriptions to `features.json`.
+The default config uses exactly these eight features (`python -m qcg_ml features` prints them):
 
 | Feature | Definition |
 | --- | --- |
-| `num_qubits`, `num_clbits` | Register sizes |
-| `total_gates` | Entries in `gates`, identity included. Measurements are not counted |
-| `count_<gate>` | One count for each supported gate: `cx cz h i rx ry rz s swap t x y z` |
-| `single_qubit_gates`, `two_qubit_gates` | Gates acting on one qubit, and on two (cx, cz, swap) |
-| `parametric_gates` | rx + ry + rz |
-| `depth` | `QuantumCircuit.depth()` of the circuit from the app's `build_circuit`, measurements included |
-| `num_measurements` | Entries in `measurements` |
-| `entangling_gates` | cx + cz (SWAP is excluded because it does not entangle) |
-| `entangling_pairs` | Distinct unordered qubit pairs joined by cx or cz |
-| `largest_entangling_component` | Qubits in the largest connected component of the cx/cz graph. An isolated qubit counts as 1 |
-| `interaction_pairs`, `largest_interaction_component` | The same two features, over a graph that also includes SWAP edges |
-| `active_qubits` | Qubits touched by any non-identity gate |
-| `h_before_cx_control` | 1 if some cx's control qubit had an h earlier in the gate list |
+| `num_qubits` | Size of the quantum register |
+| `hadamard_count` | Number of `h` gates |
+| `pauli_x_count`, `pauli_y_count`, `pauli_z_count` | Number of `x`, `y` and `z` gates, separately |
+| `pauli_total` | Sum of the three Pauli counts. The identity `i` is not counted |
+| `cnot_count` | Number of `cx` gates (`cz` and `swap` are not counted) |
+| `depth` | Circuit depth with measurements included, from a documented as-soon-as-possible layering over qubit and classical-bit wires. It equals Qiskit's `QuantumCircuit.depth()` of the app-built circuit; a parity test checks this against the backend's builder whenever the backend is importable |
 
-### Model and training
+An optional `extended` set (`configs/extended.json`) appends the 21 structural features of the first version of this classifier, such as per-gate counts, entangling pairs, connected components and `h_before_cx_control`. Every feature is documented in `research/ml/README.md` and saved with each run in `features.json`.
 
-The model is an MLP (28 → 64 → 64 → 7, ReLU, dropout 0.1) trained with cross-entropy and Adam (learning rate 1e-3, weight decay 1e-4, batch size 64). The data gets a stratified 70/15/15 train/validation/test split. A standard scaler is fitted on the training split only. Validation runs after every epoch. The best checkpoint is chosen by validation macro F1, with ties going to the lower validation loss. Early stopping waits 10 epochs without improvement, up to a maximum of 60 epochs. The test split is scored once, with the best checkpoint.
+### Dataset, split and model
 
-Metrics are computed in NumPy (no scikit-learn): accuracy, macro and per-class precision, recall and F1, and a confusion matrix for validation and test. Every hyperparameter is in `research/configs/default.json`, and `research/configs/smoke.json` is a seconds-long sanity run.
-
-Determinism: the Python, NumPy and torch seeds come from the config. The run calls `torch.use_deterministic_algorithms(True)`, uses one CPU thread and draws batches from a seeded generator. Only the CPU device is accepted.
+`generate-dataset` writes 100 specs for each of seven categories (`superposition`, `bell`, `ghz`, `basis_state`, `rotation`, `swap_permutation`, `random_mixed`), 700 in total, to `research/ml/data/circuits.jsonl`, with seed 1234 and SHA-256 `29dc916d1a020376f41fcd91afbb43c606cdf76d531286f9295664821008f8bd`. Each label is the recipe that built the spec. The split is stratified 70/15/15 by class with a seeded permutation, and a standard scaler is fitted on the training split only. The model is an MLP (8 → 64 → 64 → 7) trained with cross-entropy and Adam. The best checkpoint is chosen by validation macro F1, with early stopping, and the test split is scored once with it.
 
 ### Commands
 
-With Docker, the `research` service is in a Compose profile, so `docker compose up` neither builds nor starts it. It reuses the backend image's build cache, bind-mounts `backend/research/{runs,data}` so outputs land on the host, and mounts `backend/research/configs` read-only:
+The `research` Compose service is in a profile, so `docker compose up --build` neither builds nor starts it. It builds from `research/ml/Dockerfile` (python:3.11-slim with CPU torch from the official CPU index) and bind-mounts `research/ml/runs` and `research/ml/data`, plus `research/ml/configs` read-only. These commands work on Windows Docker Desktop and in Codespaces:
 
 ```bash
-docker compose run --rm --build research generate-dataset
-docker compose run --rm research train
-docker compose run --rm research train --config research/configs/smoke.json
-docker compose run --rm research evaluate --run-dir research/runs/<run-name>
-docker compose run --rm research evaluate --run-dir research/runs/<run-name> --checkpoint last
+docker compose --profile research build research
+docker compose --profile research run --rm research generate-dataset
+docker compose --profile research run --rm research train
+docker compose --profile research run --rm research train --config configs/extended.json
+docker compose --profile research run --rm research evaluate --run-dir runs/<run-name>
+docker compose --profile research run --rm --entrypoint pytest research
 ```
 
-The container writes files as uid:gid `1000:1000` by default. On Linux, if your user has another id, set `RESEARCH_UID=$(id -u) RESEARCH_GID=$(id -g)`. Pass `--build` again after changing code under `backend/research/`. The plain backend service can run the same commands, but its outputs stay inside the container: `docker compose run --rm backend python -m research train`.
-
-Locally, from `backend/` with the backend venv active:
+The container writes as uid:gid `1000:1000`. On Linux with another id, set `RESEARCH_UID=$(id -u) RESEARCH_GID=$(id -g)`. Without Docker, from `research/ml/`:
 
 ```bash
-pip install "torch==2.6.0+cpu" --index-url https://download.pytorch.org/whl/cpu
-python -m research generate-dataset
-python -m research train --config research/configs/default.json   # or: python -m research.train
-python -m research evaluate --run-dir research/runs/<run-name>
+pip install -r requirements.txt
+python -m qcg_ml generate-dataset
+python -m qcg_ml train
+python -m qcg_ml evaluate --run-dir runs/<run-name>
+pytest
 ```
-
-Useful flags are `--seed` (overrides the dataset, split and training seeds together), `--samples-per-class`, `--epochs`, `--name`, `--run-dir` and `--dataset`. `evaluate --dataset <file.jsonl>` scores every sample in another dataset instead of the run's test split. Relative paths are resolved against `backend/`.
-
-Tests: `pytest` in `backend/` runs the research tests too. The feature, dataset and import tests need no torch. The training and reproducibility tests are skipped when torch is not installed, and they run in a few seconds when it is.
 
 ### Outputs
 
-Each run is written to `backend/research/runs/<name>-<UTC timestamp>/` (git-ignored apart from its README) and contains:
+Each run writes `research/ml/runs/<name>-<UTC timestamp>/` (git-ignored apart from its README): `checkpoints/best.pt` and `last.pt`, `config.json`, `scaler.json`, `label_map.json`, `features.json`, `history.csv`, `metrics.json` (validation and test loss, accuracy, macro and per-class precision/recall/F1, confusion matrices), and per-split confusion-matrix and per-class CSVs. `evaluate` adds `evaluation_<checkpoint>.json`.
 
-- `checkpoints/best.pt` and `checkpoints/last.pt`
-- `config.json`, `label_map.json`, `scaler.json` (train-split means and scales), `features.json`
-- `history.csv` and `loss_curve.png`, with per-epoch train and validation loss, validation accuracy and validation macro F1
-- `metrics.json`, `confusion_matrix_{val,test}.csv` and `per_class_{val,test}.csv`
-- `evaluation_<checkpoint>.json`, written by `evaluate`
+### Reproducibility
 
-### Reproducing a run
-
-Use the same config and seed. If the dataset file is missing, or its metadata does not match the config, it is regenerated. The default dataset's SHA-256 is `68f97ff8c79781b7f16035e9767326caf7cda69aee1abdba8a80a013fad477f6`. A test trains twice with one seed and requires identical per-epoch history and validation and test metrics. `run_training` with the default config produced the same `metrics.json` and `history.csv` in the Docker image and in a local Python 3.11 venv with torch 2.6.0+cpu. Other torch versions or CPUs may differ in the last digits.
+Seeds for Python, NumPy and torch come from the config, deterministic algorithms are on, training uses one CPU thread, and batches come from a seeded generator. Tests pin the default dataset digest and require two same-seed runs to give identical metrics. With torch 2.6.0+cpu, the default run gave byte-identical `metrics.json` and `history.csv` in the Docker image (Python 3.11) and in a local venv (Python 3.12).
 
 ### Measured results
 
-These come from **a single run on synthetic data**: the default config with seed 1234 and torch 2.6.0+cpu. The run used 1,470 training, 315 validation and 315 test specs (45 per class in each evaluation split) and trained for all 60 epochs. The best checkpoint was epoch 60.
+**A single run on a small synthetic dataset**: default config, basic features, seed 1234. There were 490 training, 105 validation and 105 test specs (15 per class in each evaluation split). Training stopped early after 54 epochs, and the best checkpoint is epoch 44.
 
-| Split | Accuracy | Macro precision | Macro recall | Macro F1 | Loss |
-| --- | --- | --- | --- | --- | --- |
-| Validation | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 0.0009 |
-| Test | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 0.0019 |
+| Split | n | Accuracy | Macro precision | Macro recall | Macro F1 | Loss |
+| --- | --- | --- | --- | --- | --- | --- |
+| Validation | 105 | 0.9143 | 0.9207 | 0.9143 | 0.9131 | 0.3943 |
+| Test | 105 | 0.7714 | 0.7661 | 0.7714 | 0.7658 | 0.4966 |
 
-Every class scored precision, recall and F1 of 1.0 on test, and the test confusion matrix is diagonal (45 per class). The 5-epoch `smoke.json` run, with 30 specs per class, a 32-unit hidden layer and seed 7, scored 0.8810 test accuracy and 0.8818 macro F1 on 42 test specs.
-
-A perfect score is the expected result, not evidence of a strong model. The labels come from structural rules, and the features expose that structure almost directly: for example, "no H, only X gates" is a basis state, and "rotations with no two-qubit gates" is a rotation circuit.
+On test, `superposition`, `bell` and `ghz` scored F1 0.97, `random_mixed` 0.86, `rotation` 0.71, `basis_state` 0.60 and `swap_permutation` 0.30. The basic features see SWAP and rotation gates only through `depth`, so those classes overlap with basis states. The extended set, also in a single run, scored 1.0 on the same 105 test specs because its features expose the generating rules almost directly. Neither number says anything about real circuits.
 
 ### Limitations
 
-- The data is synthetic and the labels are rule-derived. The classifier says nothing about language-model output, real algorithms, hardware or noise, and it is not a circuit generator.
-- The categories are separable from hand-made features, so accuracy near 1.0 is the ceiling to expect rather than a finding. Harder tasks need new labels: for example, simulated properties such as entanglement entropy, or near-miss specs that break a category's rule.
-- The features ignore gate order, apart from `depth` and `h_before_cx_control`, and ignore angles. Two specs with the same gate multiset look almost identical to the model.
-- There is one run per config. No variance across seeds, no hyperparameter search and no baseline model are reported.
-- There is no second head. A binary "is entangling" target was left out because, defined from the construction, it would just restate the category, and defined from the gates, it would just restate a feature.
-- Only the CPU device is supported, and no GPU dependencies are added.
+- Synthetic data with rule-derived labels. Meaningful generalisation needs a larger, representative dataset, and these results say nothing about real-world performance.
+- One run and one seed per config. No variance across seeds, hyperparameter search or baseline is reported, and 105 test specs make every metric noisy.
+- The basic features ignore gate order (apart from `depth`), angles, and gates other than h, x, y, z and cx.
+- The classifier is not used by the app and is not a circuit generator. CPU only.
 
 ## Project layout
 
@@ -437,13 +400,13 @@ backend/app/schemas      circuit spec
 backend/app/services     Groq provider, retries, history, workflows, file extraction
 backend/app/quantum      gate map, builder, Aer, SVG, reference specs
 backend/app/utils        redaction and shot limits
-backend/research         offline PyTorch circuit-category classifier (not imported by the API)
 backend/tests            pytest
 frontend/src/components  UI pieces
 frontend/src/pages       home page
 frontend/src/services    API client
 frontend/src/hooks       request state
 frontend/src/types       shared response types
+research/ml              offline PyTorch circuit classifier (separate image, not imported by the API)
 ```
 
 Another language-model provider can implement `CircuitLLM` in `backend/app/services/llm/base.py`: `complete` for spec generation and `transcribe_images` for file prompts. Only the Groq adapter is wired up.
@@ -511,7 +474,7 @@ cd .. && python -m pytest matlab/tools     # mapping and metrics, standard libra
 
 ## Limitations
 
-- No fine-tuning of the language model. The only trained checkpoint is the offline synthetic-data classifier in `backend/research`, which is not used by the app.
+- No fine-tuning of the language model. The only trained checkpoint is the offline synthetic-data classifier in `research/ml`, which is not used by the app.
 - No circuit optimizer and no compiler beyond the gates Aer can run directly.
 - One live language-model adapter. The provider interface is there so another adapter can be added later.
 - `MAX_QUBITS` defaults to 8 and cannot be configured above 16. This is a statevector-sized simulator, not a device.
