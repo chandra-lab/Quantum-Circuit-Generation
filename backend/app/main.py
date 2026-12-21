@@ -10,6 +10,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.routes import router
+from app.research.api import router as research_router
+from app.research.repository import build_repository
+from app.research.tracker import ExperimentTracker
 from app.core.config import Settings, get_settings
 from app.core.errors import AppError, error_payload
 from app.services.explanation import explain_errors
@@ -82,6 +85,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.state.history = build_history(settings.history_enabled, settings.history_database_path)
     app.state.llm = GroqProvider(settings)
+    app.state.research = ExperimentTracker(
+        build_repository(settings.research_tracking_enabled, settings.research_db_path),
+        settings,
+    )
 
     app.add_middleware(
         RequestSizeLimitMiddleware,
@@ -127,10 +134,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     app.include_router(router, prefix="/api")
+    app.include_router(research_router, prefix="/api")
     logger.info(
-        "service ready llm_configured=%s model=%s",
+        "service ready llm_configured=%s model=%s research_tracking=%s",
         settings.llm_configured,
         settings.groq_model,
+        app.state.research.enabled,
     )
     return app
 

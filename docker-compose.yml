@@ -26,6 +26,13 @@ services:
       MAX_EXTRACTED_CHARS: ${MAX_EXTRACTED_CHARS:-6000}
       HISTORY_ENABLED: ${HISTORY_ENABLED:-true}
       HISTORY_DATABASE_PATH: ${HISTORY_DATABASE_PATH:-/tmp/qcg-history.db}
+      RESEARCH_TRACKING_ENABLED: ${RESEARCH_TRACKING_ENABLED:-true}
+      RESEARCH_DB_PATH: ${RESEARCH_DB_PATH:-/data/research.db}
+      GIT_SHA: ${GIT_SHA:-}
+    # Experiment records survive `docker compose down` and rebuilds.
+    # `docker compose down -v` deletes them.
+    volumes:
+      - research-data:/data
     healthcheck:
       test:
         [
@@ -76,3 +83,6 @@ services:
       retries: 5
       start_period: 10s
     restart: unless-stopped
+
+volumes:
+  research-data:

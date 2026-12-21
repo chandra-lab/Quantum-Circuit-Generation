@@ -24,6 +24,8 @@ def make_settings(tmp_path, **overrides) -> Settings:
         "llm_max_retries": 3,
         "history_enabled": True,
         "history_database_path": str(tmp_path / "history.db"),
+        "research_tracking_enabled": True,
+        "research_db_path": str(tmp_path / "research.db"),
         "max_request_bytes": 65536,
         "max_prompt_chars": 4000,
         "cors_origins": "http://localhost:8080",

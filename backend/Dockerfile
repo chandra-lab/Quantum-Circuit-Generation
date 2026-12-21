@@ -24,7 +24,8 @@ RUN pip install --no-cache-dir --upgrade pip \
 COPY app ./app
 
 RUN useradd --create-home --uid 10001 appuser \
-    && mkdir -p /tmp/mpl \
+    && mkdir -p /tmp/mpl /data \
+    && chown appuser /data \
     && chmod 1777 /tmp/mpl
 USER appuser
 

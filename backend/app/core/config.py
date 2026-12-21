@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     max_extracted_chars: int = Field(default=6000, ge=200, le=20_000)
     history_enabled: bool = True
     history_database_path: str = "data/history.db"
+    research_tracking_enabled: bool = True
+    research_db_path: str = "data/research.db"
+    git_sha: str = ""
 
     @field_validator(
         "groq_api_key",
@@ -42,6 +45,8 @@ class Settings(BaseSettings):
         "groq_vision_model",
         "cors_origins",
         "history_database_path",
+        "research_db_path",
+        "git_sha",
     )
     @classmethod
     def strip_text(cls, value: str) -> str:
