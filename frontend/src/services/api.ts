@@ -68,7 +68,7 @@ export function parseApiError(status: number, body: unknown): ApiError {
   return new ApiError(status, "request_failed", "Request failed.");
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try {
     response = await fetch(`${apiBase}${path}`, {
