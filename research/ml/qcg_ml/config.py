@@ -7,27 +7,32 @@ from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any
 
-RESEARCH_DIR = Path(__file__).resolve().parent
-BACKEND_DIR = RESEARCH_DIR.parent
-DEFAULT_CONFIG_PATH = RESEARCH_DIR / "configs" / "default.json"
+PACKAGE_DIR = Path(__file__).resolve().parent
+ML_DIR = PACKAGE_DIR.parent
+DEFAULT_CONFIG_PATH = ML_DIR / "configs" / "default.json"
 
 
 def resolve_path(path: str | Path) -> Path:
-    """Relative paths in configs are relative to backend/, whatever the working directory."""
+    """Relative paths in configs are relative to research/ml/ (``/app`` in the image), whatever the working directory."""
     candidate = Path(path)
-    return candidate if candidate.is_absolute() else BACKEND_DIR / candidate
+    return candidate if candidate.is_absolute() else ML_DIR / candidate
 
 
 @dataclass
 class DatasetConfig:
     seed: int = 1234
-    samples_per_class: int = 300
+    samples_per_class: int = 100
     min_qubits: int = 1
     # Matches the app's MAX_QUBITS default. Specs are validated against this bound.
     max_qubits: int = 8
     max_gates: int = 128
     max_padding_gates: int = 4
-    path: str = "research/data/circuits.jsonl"
+    path: str = "data/circuits.jsonl"
+
+
+@dataclass
+class FeatureConfig:
+    set: str = "basic"
 
 
 @dataclass
@@ -61,8 +66,9 @@ class TrainConfig:
 @dataclass
 class ExperimentConfig:
     name: str = "default"
-    runs_dir: str = "research/runs"
+    runs_dir: str = "runs"
     dataset: DatasetConfig = field(default_factory=DatasetConfig)
+    features: FeatureConfig = field(default_factory=FeatureConfig)
     split: SplitConfig = field(default_factory=SplitConfig)
     model: ModelConfig = field(default_factory=ModelConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
@@ -110,6 +116,8 @@ def validate_config(config: ExperimentConfig) -> None:
         raise ValueError("dataset.max_qubits must be at least 3 so GHZ samples exist")
     if data.samples_per_class < 3:
         raise ValueError("dataset.samples_per_class must be at least 3")
+    if config.features.set not in ("basic", "extended"):
+        raise ValueError("features.set must be basic or extended")
     split = config.split
     if min(split.train, split.val, split.test) <= 0 or abs(split.train + split.val + split.test - 1) > 1e-9:
         raise ValueError("split fractions must be positive and sum to 1")

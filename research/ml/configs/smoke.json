@@ -1,6 +1,6 @@
 {
   "name": "smoke",
-  "runs_dir": "research/runs",
+  "runs_dir": "runs",
   "dataset": {
     "seed": 7,
     "samples_per_class": 30,
@@ -8,7 +8,10 @@
     "max_qubits": 8,
     "max_gates": 128,
     "max_padding_gates": 4,
-    "path": "research/data/smoke.jsonl"
+    "path": "data/smoke.jsonl"
+  },
+  "features": {
+    "set": "basic"
   },
   "split": {
     "seed": 7,

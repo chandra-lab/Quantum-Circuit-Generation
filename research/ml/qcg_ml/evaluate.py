@@ -14,13 +14,14 @@ from typing import Any
 import numpy as np
 import torch
 
-from research.config import load_config
-from research.dataset import read_dataset
-from research.features import FEATURE_NAMES
-from research.metrics import classification_report, write_confusion_csv
-from research.model import build_model, seed_everything
-from research.prep import StandardScaler, stratified_split
-from research.train import load_or_generate_dataset, prepare_arrays
+from qcg_ml.config import load_config
+from qcg_ml.dataset import read_dataset
+from qcg_ml import GENERALISATION_CAVEAT
+from qcg_ml.features import feature_names
+from qcg_ml.metrics import classification_report, write_confusion_csv
+from qcg_ml.model import build_model, seed_everything
+from qcg_ml.prep import StandardScaler, stratified_split
+from qcg_ml.train import load_or_generate_dataset, prepare_arrays
 
 
 def evaluate_run(
@@ -37,7 +38,7 @@ def evaluate_run(
     label_map: dict[str, int] = json.loads((run / "label_map.json").read_text(encoding="utf-8"))
     class_names = [name for name, _ in sorted(label_map.items(), key=lambda item: item[1])]
     scaler_state = json.loads((run / "scaler.json").read_text(encoding="utf-8"))
-    if scaler_state["feature_names"] != list(FEATURE_NAMES):
+    if scaler_state["feature_names"] != list(feature_names(config.features.set)):
         raise ValueError("feature set changed since this run was trained")
     scaler = StandardScaler.from_state_dict(scaler_state)
 
@@ -60,6 +61,7 @@ def evaluate_run(
     report = {
         "source": source,
         "checkpoint": checkpoint,
+        "caveat": GENERALISATION_CAVEAT,
         "loss": loss,
         **classification_report(labels, np.asarray(logits.argmax(dim=1)), class_names),
     }
