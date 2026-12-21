@@ -3,7 +3,8 @@
 Each category has a generator that builds a spec with a fixed structural recipe,
 then randomises qubit count, qubit choice, gate order where it does not matter,
 angles, and harmless padding. The label is the recipe that built the spec, so it
-is correct by construction. Every spec passes the app's ``normalize_spec``.
+is correct by construction. Every spec passes ``qcg_ml.spec.validate_spec`` and,
+as ``tests/test_backend_parity.py`` checks, the app's own ``normalize_spec``.
 
 Padding never changes the prepared state: it inserts identity gates anywhere,
 or an adjacent self-inverse pair (``x x`` or ``z z``) on one qubit.
@@ -21,8 +22,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from app.schemas.circuit import normalize_spec
-from research.config import DatasetConfig
+from qcg_ml.config import DatasetConfig
+from qcg_ml.spec import validate_spec
 
 CATEGORIES: tuple[str, ...] = (
     "superposition",
@@ -173,7 +174,7 @@ def make_spec(category: str, index: int, rng: random.Random, config: DatasetConf
         "measurements": [{"qubit": q, "clbit": q} for q in range(n)],
         "description": "Synthetic rule-labelled sample for the research classifier.",
     }
-    return normalize_spec(payload, max_qubits=config.max_qubits, max_gates=config.max_gates).public_dict()
+    return validate_spec(payload, max_qubits=config.max_qubits, max_gates=config.max_gates)
 
 
 def generate_dataset(config: DatasetConfig) -> list[dict[str, Any]]:

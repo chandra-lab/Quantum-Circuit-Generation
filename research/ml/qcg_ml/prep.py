@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from research.config import SplitConfig
+from qcg_ml.config import SplitConfig
 
 
 def stratified_split(labels: np.ndarray, config: SplitConfig) -> dict[str, np.ndarray]:

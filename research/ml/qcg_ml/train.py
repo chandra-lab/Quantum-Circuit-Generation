@@ -1,7 +1,7 @@
 """Train the circuit-category classifier and write a self-contained run directory.
 
-Usage: ``python -m research.train --config research/configs/default.json``
-(the same as ``python -m research train ...``).
+Usage: ``python -m qcg_ml.train --config configs/default.json``
+(the same as ``python -m qcg_ml train ...``), run from ``research/ml/``.
 """
 
 from __future__ import annotations
@@ -18,12 +18,13 @@ import numpy as np
 import torch
 from torch import nn
 
-from research.config import ExperimentConfig, resolve_path, save_config
-from research.dataset import CATEGORIES, generate_dataset, read_dataset, write_dataset
-from research.features import FEATURE_DESCRIPTIONS, FEATURE_NAMES, feature_matrix
-from research.metrics import classification_report, write_confusion_csv, write_per_class_csv
-from research.model import CircuitClassifier, seed_everything
-from research.prep import StandardScaler, stratified_split
+from qcg_ml import GENERALISATION_CAVEAT
+from qcg_ml.config import ExperimentConfig, resolve_path, save_config
+from qcg_ml.dataset import CATEGORIES, generate_dataset, read_dataset, write_dataset
+from qcg_ml.features import FEATURE_DESCRIPTIONS, feature_matrix, feature_names
+from qcg_ml.metrics import classification_report, write_confusion_csv, write_per_class_csv
+from qcg_ml.model import CircuitClassifier, seed_everything
+from qcg_ml.prep import StandardScaler, stratified_split
 
 
 def load_or_generate_dataset(config: ExperimentConfig) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -43,6 +44,7 @@ def prepare_arrays(records: list[dict[str, Any]], config: ExperimentConfig) -> t
     features = np.asarray(
         feature_matrix(
             [r["spec"] for r in records],
+            feature_set=config.features.set,
             max_qubits=config.dataset.max_qubits,
             max_gates=config.dataset.max_gates,
         ),
@@ -76,6 +78,7 @@ def _checkpoint(model: nn.Module, config: ExperimentConfig, input_dim: int, epoc
         "dropout": config.model.dropout,
         "monitor": config.train.monitor,
         "monitor_value": value,
+        "feature_set": config.features.set,
     }
 
 
@@ -184,8 +187,12 @@ def run_training(config: ExperimentConfig, run_dir: str | Path | None = None, *,
         write_confusion_csv(reports[name], target / f"confusion_matrix_{name}.csv")
         write_per_class_csv(reports[name], target / f"per_class_{name}.csv")
 
+    names = list(feature_names(config.features.set))
     metrics = {
         "description": "Circuit-category classifier on synthetic, rule-labelled specs. Single run.",
+        "caveat": GENERALISATION_CAVEAT,
+        "feature_set": config.features.set,
+        "features": names,
         "checkpoint": "best",
         "best_epoch": best_epoch,
         "epochs_run": len(history),
@@ -201,8 +208,8 @@ def run_training(config: ExperimentConfig, run_dir: str | Path | None = None, *,
     (target / "label_map.json").write_text(
         json.dumps({name: index for index, name in enumerate(CATEGORIES)}, indent=2) + "\n", encoding="utf-8"
     )
-    (target / "scaler.json").write_text(json.dumps(scaler.state_dict(list(FEATURE_NAMES)), indent=2) + "\n", encoding="utf-8")
-    (target / "features.json").write_text(json.dumps(FEATURE_DESCRIPTIONS, indent=2) + "\n", encoding="utf-8")
+    (target / "scaler.json").write_text(json.dumps(scaler.state_dict(names), indent=2) + "\n", encoding="utf-8")
+    (target / "features.json").write_text(json.dumps({name: FEATURE_DESCRIPTIONS[name] for name in names}, indent=2) + "\n", encoding="utf-8")
     (target / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
     with (target / "history.csv").open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(history[0]))
@@ -220,7 +227,7 @@ def run_training(config: ExperimentConfig, run_dir: str | Path | None = None, *,
 
 
 def main(argv: list[str] | None = None) -> int:
-    from research.cli import main as cli_main
+    from qcg_ml.cli import main as cli_main
 
     return cli_main(["train", *(argv if argv is not None else sys.argv[1:])])
 
